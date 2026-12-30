@@ -5,9 +5,13 @@
  *   POST   /api/me/routes                 save { course, visibility, params }
  *   GET    /api/me/routes/{id}            read one of mine
  *   PUT    /api/me/routes/{id}            update course / visibility / params
- *   DELETE /api/me/routes/{id}            delete (not once submitted)
+ *   DELETE /api/me/routes/{id}            delete (a submitted course too: its library PR stays)
  *   POST   /api/me/routes/{id}/submit     open a library PR with the course JSON
  *   GET    /api/routes/{id}[.kml|.gpx]    public for link/submitted (CORS *), owner-only for private
+ *
+ * A submitted course is locked while its library PR is open or merged; if the PR is closed
+ * unmerged it goes back to private, so the rower can edit, resubmit or delete it.
+ * in_crewnerd chooses whether a course rides along in the rower's CrewNerd file.
  *
  * Every course is normalised and checked with the validate_course.py rules (errors and
  * warnings both refuse), so whatever is stored or downloaded passes the library's PR check.
@@ -40,6 +44,11 @@ export interface OpenPrResult {
 	error?: string;
 }
 
+export type PrState = 'open' | 'merged' | 'closed' | 'unknown';
+
+/** At most this many submitted courses have their PR checked per list request. */
+const MAX_PR_CHECKS_PER_LIST = 10;
+
 export interface UserRouteDeps {
 	getAthleteId(request: Request): Promise<string | null>;
 	corsHeaders(request: Request): Record<string, string>;
@@ -47,6 +56,8 @@ export interface UserRouteDeps {
 	nextLibraryId(): Promise<string>;
 	/** Open the library PR for a course (JSON + KML). */
 	openLibraryPr(course: CourseJson, kml: string): Promise<OpenPrResult>;
+	/** State of a library PR by its URL; 'unknown' when GitHub can't say. */
+	prState(prUrl: string): Promise<PrState>;
 }
 
 interface RouteRow {
@@ -57,6 +68,8 @@ interface RouteRow {
 	params_json: string | null;
 	pr_url: string | null;
 	library_id: string | null;
+	in_crewnerd: number;
+	course_changed_at: string;
 	created_at: string;
 	updated_at: string;
 }
@@ -154,6 +167,7 @@ function toApi(row: RouteRow) {
 		params: row.params_json ? JSON.parse(row.params_json) : null,
 		prUrl: row.pr_url,
 		libraryId: row.library_id,
+		inCrewnerd: row.in_crewnerd !== 0,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
 	};
@@ -183,15 +197,39 @@ async function getRow(env: Env, id: string): Promise<RouteRow | null> {
 	return (await env.DB!.prepare('SELECT * FROM user_routes WHERE id = ?').bind(id).first<RouteRow>()) ?? null;
 }
 
-/** The rower's own built courses as KML folders, for the CrewNerd liked-courses bundle. */
-export async function builtRouteKmlFolders(env: Env, athleteId: string): Promise<string[]> {
+/**
+ * The rower's own built courses as KML folders, for the CrewNerd liked-courses bundle: those
+ * they left switched on, less any submitted course whose library copy they already like.
+ */
+export async function builtRouteKmlFolders(env: Env, athleteId: string, likedIds: Set<string>): Promise<string[]> {
 	if (!env.DB) return [];
 	try {
-		const { results } = await env.DB.prepare('SELECT course_json FROM user_routes WHERE athlete_id = ? ORDER BY updated_at DESC').bind(athleteId).all<{ course_json: string }>();
-		return (results ?? []).map((r) => courseKmlFolder(JSON.parse(r.course_json) as CourseJson, { crewnerd: true }));
+		const { results } = await env.DB.prepare('SELECT course_json, library_id FROM user_routes WHERE athlete_id = ? AND in_crewnerd = 1 ORDER BY updated_at DESC')
+			.bind(athleteId)
+			.all<{ course_json: string; library_id: string | null }>();
+		return (results ?? [])
+			.filter((r) => !(r.library_id && likedIds.has(r.library_id)))
+			.map((r) => courseKmlFolder(JSON.parse(r.course_json) as CourseJson, { crewnerd: true }));
 	} catch {
 		return [];
 	}
+}
+
+/** Same gates (names, order, points)? Renaming the course or editing notes doesn't change them. */
+function sameGates(a: CourseJson, b: CourseJson): boolean {
+	return JSON.stringify(a.polygons) === JSON.stringify(b.polygons);
+}
+
+/**
+ * A submitted course whose library PR was closed unmerged goes back to private, so the rower
+ * can edit, resubmit or delete it (review: a submitted course stays locked otherwise).
+ */
+async function unlockIfPrClosed(env: Env, row: RouteRow, deps: UserRouteDeps): Promise<RouteRow> {
+	if (row.visibility !== 'submitted' || !row.pr_url) return row;
+	if ((await deps.prState(row.pr_url)) !== 'closed') return row;
+	const now = new Date().toISOString();
+	await env.DB!.prepare("UPDATE user_routes SET visibility = 'private', pr_url = NULL, library_id = NULL, updated_at = ? WHERE id = ?").bind(now, row.id).run();
+	return { ...row, visibility: 'private', pr_url: null, library_id: null, updated_at: now };
 }
 
 /**
@@ -247,7 +285,14 @@ export async function handleUserRoutes(request: Request, env: Env, path: string,
 	if (path === '/api/me/routes' || path === '/api/me/routes/') {
 		if (method === 'GET') {
 			const { results } = await db.prepare('SELECT * FROM user_routes WHERE athlete_id = ? ORDER BY updated_at DESC').bind(athleteId).all<RouteRow>();
-			return json({ routes: (results ?? []).map(toApi) }, 200, cors);
+			let checks = 0;
+			const rows: RouteRow[] = [];
+			for (const r of results ?? []) {
+				const due = r.visibility === 'submitted' && checks < MAX_PR_CHECKS_PER_LIST;
+				if (due) checks++;
+				rows.push(due ? await unlockIfPrClosed(env, r, deps) : r);
+			}
+			return json({ routes: rows.map(toApi) }, 200, cors);
 		}
 		if (method === 'POST') {
 			const body = await readJson(request);
@@ -261,8 +306,8 @@ export async function handleUserRoutes(request: Request, env: Env, path: string,
 			if ('error' in checked) return json({ error: checked.error }, 400, cors);
 			const now = new Date().toISOString();
 			await db
-				.prepare('INSERT INTO user_routes (id, athlete_id, visibility, course_json, params_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-				.bind(id, athleteId, visibility, JSON.stringify(checked.course), cleanParams(body.params), now, now)
+				.prepare('INSERT INTO user_routes (id, athlete_id, visibility, course_json, params_json, course_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+				.bind(id, athleteId, visibility, JSON.stringify(checked.course), cleanParams(body.params), now, now, now)
 				.run();
 			const row = await getRow(env, id);
 			return json({ route: toApi(row!) }, 201, cors);
@@ -272,8 +317,9 @@ export async function handleUserRoutes(request: Request, env: Env, path: string,
 
 	const m = path.match(/^\/api\/me\/routes\/([A-Za-z0-9_-]{1,128})(\/submit)?\/?$/);
 	if (!m || !ROUTE_ID_RE.test(m[1])) return json({ error: 'Not found' }, 404, cors);
-	const row = await getRow(env, m[1]);
-	if (!row || row.athlete_id !== athleteId) return json({ error: 'Not found' }, 404, cors);
+	const stored = await getRow(env, m[1]);
+	if (!stored || stored.athlete_id !== athleteId) return json({ error: 'Not found' }, 404, cors);
+	const row = method === 'DELETE' ? stored : await unlockIfPrClosed(env, stored, deps);
 
 	if (m[2]) {
 		if (method !== 'POST') return json({ error: 'Method not allowed' }, 405, cors);
@@ -299,22 +345,30 @@ export async function handleUserRoutes(request: Request, env: Env, path: string,
 			visibility = body.visibility;
 		}
 		let courseJson = row.course_json;
+		const now = new Date().toISOString();
+		let changedAt = row.course_changed_at;
 		if (body.course !== undefined) {
 			if (row.visibility === 'submitted') return json({ error: 'A submitted course follows the library update flow' }, 409, cors);
 			const checked = checkBuiltCourse(body.course, row.id);
 			if ('error' in checked) return json({ error: checked.error }, 400, cors);
+			if (!sameGates(checked.course, JSON.parse(row.course_json) as CourseJson)) changedAt = now;
 			courseJson = JSON.stringify(checked.course);
+		}
+		let inCrewnerd = row.in_crewnerd;
+		if (body.inCrewnerd !== undefined) {
+			if (typeof body.inCrewnerd !== 'boolean') return json({ error: 'inCrewnerd must be true or false' }, 400, cors);
+			inCrewnerd = body.inCrewnerd ? 1 : 0;
 		}
 		const params = body.params !== undefined ? cleanParams(body.params) : row.params_json;
 		await db
-			.prepare('UPDATE user_routes SET visibility = ?, course_json = ?, params_json = ?, updated_at = ? WHERE id = ?')
-			.bind(visibility, courseJson, params, new Date().toISOString(), row.id)
+			.prepare('UPDATE user_routes SET visibility = ?, course_json = ?, params_json = ?, in_crewnerd = ?, course_changed_at = ?, updated_at = ? WHERE id = ?')
+			.bind(visibility, courseJson, params, inCrewnerd, changedAt, now, row.id)
 			.run();
 		return json({ route: toApi((await getRow(env, row.id))!) }, 200, cors);
 	}
 
 	if (method === 'DELETE') {
-		if (row.visibility === 'submitted') return json({ error: 'A submitted course can no longer be deleted here' }, 409, cors);
+		// Allowed for a submitted course too: it removes the rower's copy, the library PR stays.
 		await db.prepare('DELETE FROM user_routes WHERE id = ?').bind(row.id).run();
 		return json({ deleted: row.id }, 200, cors);
 	}
