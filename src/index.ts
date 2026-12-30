@@ -1,3 +1,6 @@
+import { builtRouteKmlFolders, handleUserRoutes, submitCourseJsonToLibrary, type PrState, type UserRouteDeps } from './user-routes';
+import { TIMED_COURSE_ID, describeBuiltCourseTimes, isBuiltCourseId, loadBuiltCourseForTiming } from './course-timing';
+import type { CourseJson } from './course-validate';
 import { unzipSync } from 'fflate';
 import { kmlToCourse, haversine, type CourseFromKml } from './kml-to-course';
 import { calculateCourseTime, type TrackPoint } from './course-time';
@@ -172,6 +175,12 @@ export default {
       });
     }
 
+    // Rower-built courses from the route builder (rownative/courses#34)
+    if (path.startsWith('/api/me/routes') || path.startsWith('/api/routes/')) {
+      const res = await handleUserRoutes(request, env, path, userRouteDeps(env));
+      if (res) return res;
+    }
+
     // Course index (optional geo filter: ?lat=&lon=&radius=)
     if (path === '/api/courses/' || path === '/api/courses') {
       const latVal = url.searchParams.get('lat');
@@ -218,7 +227,8 @@ export default {
       const athleteId = await getAthleteIdFromRequest(request, env);
       if (!athleteId) return new Response('Unauthorised', { status: 401 });
       const liked: string[] = env.ROWING_COURSES ? JSON.parse((await env.ROWING_COURSES.get(`liked:${athleteId}`)) ?? '[]') : [];
-      return bundleKml(liked);
+      // CrewNerd syncs this file: the rower's own built courses ride along with the liked ones.
+      return bundleKml(liked, await builtRouteKmlFolders(env, athleteId, new Set(liked.map(String))));
     }
 
     // Single course KML
@@ -530,6 +540,9 @@ export default {
       if (!athleteId) {
         return jsonResponse({ error: 'Unauthorised' }, 401, true);
       }
+      if ((request.headers.get('Content-Type') ?? '').includes('application/json')) {
+        return handleSubmitCourseJson(request, env);
+      }
       const result = await handleSubmitKml(request, env);
       return result;
     }
@@ -561,7 +574,7 @@ export default {
     }
 
     // POST /api/courses/{id}/calculate-time
-    const calcMatch = path.match(/^\/api\/courses\/(\d+)\/calculate-time\/?$/);
+    const calcMatch = path.match(new RegExp(`^/api/courses/${TIMED_COURSE_ID}/calculate-time/?$`));
     if (calcMatch && request.method === 'POST') {
       const courseId = calcMatch[1];
       const session = await getSessionFromRequest(request, env);
@@ -570,7 +583,7 @@ export default {
     }
 
     // POST /api/courses/{id}/course-times — save course time
-    const saveMatch = path.match(/^\/api\/courses\/(\d+)\/course-times\/?$/);
+    const saveMatch = path.match(new RegExp(`^/api/courses/${TIMED_COURSE_ID}/course-times/?$`));
     if (saveMatch && request.method === 'POST') {
       const courseId = saveMatch[1];
       const athleteId = await getAthleteIdFromRequest(request, env);
@@ -717,7 +730,7 @@ async function fetchFromGitHub(url: string, contentType: string): Promise<Respon
   });
 }
 
-async function bundleKml(ids: string[]): Promise<Response> {
+async function bundleKml(ids: string[], extraFolders: string[] = []): Promise<Response> {
   const folders = await Promise.all(ids.map(async id => {
     const res = await fetch(`${COURSES_BASE}/kml/${id}.kml`);
     if (!res.ok) return '';
@@ -730,7 +743,7 @@ async function bundleKml(ids: string[]): Promise<Response> {
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
     <name>rownative courses</name>
-    ${folders.filter(Boolean).join('\n    ')}
+    ${[...folders, ...extraFolders].filter(Boolean).join('\n    ')}
   </Document>
 </kml>`;
 
@@ -1463,6 +1476,57 @@ async function handleSubmitKml(request: Request, env: Env): Promise<Response> {
   return jsonResponse({ prUrl: result.prUrl }, 200, true);
 }
 
+function userRouteDeps(env: Env): UserRouteDeps {
+  return {
+    getAthleteId: (request) => getAthleteIdFromRequest(request, env),
+    corsHeaders,
+    nextLibraryId: () => getNextAvailableCourseId(env),
+    openLibraryPr: async (course, kml) => {
+      const r = await openCoursePR(env, course, kml, 'builder');
+      return r.ok ? { ok: true, prUrl: r.prUrl } : { ok: false, error: r.error };
+    },
+    prState: (prUrl) => libraryPrState(env, prUrl),
+  };
+}
+
+/** open / merged / closed for a PR on the courses repo, by its html URL; 'unknown' on any doubt. */
+async function libraryPrState(env: Env, prUrl: string): Promise<PrState> {
+  const repo = env.GITHUB_REPO ?? 'rownative/courses';
+  const m = prUrl.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/);
+  if (!m || m[1] !== repo) return 'unknown';
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'rownative-worker',
+  };
+  if (env.GITHUB_TOKEN) headers['Authorization'] = `Bearer ${env.GITHUB_TOKEN}`;
+  try {
+    const res = await fetch(`${GITHUB_API}/repos/${repo}/pulls/${m[2]}`, { headers });
+    if (!res.ok) return 'unknown';
+    const pr = (await res.json()) as { state?: string; merged?: boolean };
+    if (pr.merged) return 'merged';
+    return pr.state === 'open' ? 'open' : pr.state === 'closed' ? 'closed' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** POST /api/courses/submit with a JSON body: a course in the courses/SCHEMA.md shape. */
+async function handleSubmitCourseJson(request: Request, env: Env): Promise<Response> {
+  let body: unknown;
+  try {
+    const text = await request.text();
+    if (text.length > MAX_KML_UPLOAD_BYTES) return jsonResponse({ error: 'Course too large (max 1 MB)' }, 413, true, request);
+    body = JSON.parse(text);
+  } catch {
+    return jsonResponse({ error: 'Expected a JSON course' }, 400, true, request);
+  }
+  const course = body && typeof body === 'object' && 'course' in body ? (body as { course: unknown }).course : body;
+  const res = await submitCourseJsonToLibrary(course, userRouteDeps(env));
+  if ('error' in res) return jsonResponse({ error: res.error }, res.status, true, request);
+  return jsonResponse({ prUrl: res.prUrl, id: res.libraryId }, 200, true, request);
+}
+
 async function handleUpdateKml(request: Request, env: Env): Promise<Response> {
   const contentType = request.headers.get('Content-Type') ?? '';
   if (!contentType.includes('multipart/form-data')) {
@@ -1604,10 +1668,17 @@ async function handleCalculateTime(
   const activityId = body.activityId;
   if (!activityId) return jsonResponse({ error: 'activityId required' }, 400, true);
 
-  // Fetch course JSON
-  const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
-  if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
-  const course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  // Library courses come from GitHub; built courses (r-…) from D1, if this rower may time them.
+  let course: { id: string; polygons: unknown[]; distance_m?: number };
+  if (isBuiltCourseId(courseId)) {
+    const built = await loadBuiltCourseForTiming(env, courseId, session.athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+    course = built.course;
+  } else {
+    const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
+    if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
+    course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  }
   if (!course.polygons || course.polygons.length < 2) {
     return jsonResponse({ error: 'Invalid course' }, 400, true);
   }
@@ -1691,6 +1762,11 @@ async function handleSaveCourseTime(
   if (!activityId || typeof timeS !== 'number' || typeof distanceM !== 'number') {
     return jsonResponse({ error: 'activityId, timeS, distanceM required' }, 400, true);
   }
+  const builtCourse = isBuiltCourseId(courseId);
+  if (builtCourse) {
+    const built = await loadBuiltCourseForTiming(env, courseId, athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+  }
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const wd = workoutDate && /^\d{4}-\d{2}-\d{2}/.test(workoutDate) ? workoutDate.slice(0, 10) : null;
@@ -1706,9 +1782,10 @@ async function handleSaveCourseTime(
     priorCount = 0;
   }
 
-  const courses = await getCourseIndex(env);
+  // Built courses aren't in the library index: no first-measured notice for them.
+  const courses = builtCourse ? [] : await getCourseIndex(env);
   const status = courseStatusById(courses, courseId);
-  const notifyFirstMeasured = priorCount === 0 && status === 'provisional';
+  const notifyFirstMeasured = !builtCourse && priorCount === 0 && status === 'provisional';
 
   try {
     await env.DB.prepare(
@@ -1771,7 +1848,7 @@ async function handleGetCourseTimes(athleteId: string, env: Env): Promise<Respon
         throw colErr;
       }
     }
-    return jsonResponse({ courseTimes: results }, 200, true);
+    return jsonResponse({ courseTimes: await describeBuiltCourseTimes(env, athleteId, results) }, 200, true);
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Database error';
     return jsonResponse({ error: msg }, 500, true);
@@ -2040,6 +2117,11 @@ async function handleCreateChallenge(request: Request, athleteId: string, env: E
     const submitEnd = body.submitEnd ? String(body.submitEnd).slice(0, 19) : null;
     if (!name || !courseId || !rowStart || !rowEnd || !submitEnd) {
       return jsonResponse({ error: 'name, courseId, rowStart, rowEnd, submitEnd required' }, 400, true, request);
+    }
+    // A built course can change or vanish at its owner's whim: challenges need a reviewed,
+    // stable library course (courses#36).
+    if (isBuiltCourseId(courseId)) {
+      return jsonResponse({ error: 'Challenges run on library courses. Submit this course to the library first, then set the challenge on it once its pull request is merged.' }, 400, true, request);
     }
     const rs = new Date(rowStart);
     const re = new Date(rowEnd);
@@ -2713,10 +2795,17 @@ async function handleChallengeSubmit(
     }, 400, true);
   }
 
-  // Fetch course JSON
-  const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
-  if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
-  const course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  // Library courses come from GitHub; built courses (r-…) from D1, if this rower may time them.
+  let course: { id: string; polygons: unknown[]; distance_m?: number };
+  if (isBuiltCourseId(courseId)) {
+    const built = await loadBuiltCourseForTiming(env, courseId, session.athleteId);
+    if ('error' in built) return jsonResponse({ error: built.error }, built.status, true);
+    course = built.course;
+  } else {
+    const courseRes = await fetch(`${COURSES_BASE}/courses/${courseId}.json`);
+    if (!courseRes.ok) return jsonResponse({ error: 'Course not found' }, 404, true);
+    course = (await courseRes.json()) as { id: string; polygons: unknown[]; distance_m?: number };
+  }
   if (!course.polygons || course.polygons.length < 2) {
     return jsonResponse({ error: 'Invalid course' }, 400, true);
   }
@@ -2950,9 +3039,9 @@ type OpenCoursePRResult = { ok: true; prUrl: string } | { ok: false; error: stri
 
 async function openCoursePR(
   env: Env,
-  courseJson: CourseFromKml,
+  courseJson: CourseFromKml | CourseJson,
   kmlContent: string,
-  source: 'rowsandall' | 'web' = 'rowsandall'
+  source: 'rowsandall' | 'web' | 'builder' = 'rowsandall'
 ): Promise<OpenCoursePRResult> {
   const token = env.GITHUB_TOKEN;
   if (!token) return { ok: false, error: 'GitHub token not configured (GITHUB_TOKEN secret)' };
@@ -2965,13 +3054,17 @@ async function openCoursePR(
   const branchName = `import-course-${id}-${Date.now()}`;
   const courseName = courseJson.name ?? id;
   const title =
-    source === 'web'
-      ? `Add course ${id} from web submission`
-      : `Import course ${id} from Rowsandall`;
+    source === 'builder'
+      ? `Add course ${id} from the route builder`
+      : source === 'web'
+        ? `Add course ${id} from web submission`
+        : `Import course ${id} from Rowsandall`;
   const body =
-    source === 'web'
-      ? `Submitted via rownative.icu. Course: ${courseName}`
-      : `Migrated from Rowsandall export. Course: ${courseName}`;
+    source === 'builder'
+      ? `Built with the rownative.icu route builder and checked with the validate_course rules. Course: ${courseName}`
+      : source === 'web'
+        ? `Submitted via rownative.icu. Course: ${courseName}`
+        : `Migrated from Rowsandall export. Course: ${courseName}`;
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,

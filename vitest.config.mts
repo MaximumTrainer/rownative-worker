@@ -1,8 +1,23 @@
-import { defineWorkersConfig, readD1Migrations } from '@cloudflare/vitest-pool-workers/config';
+import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-pool-workers';
+import { defineConfig } from 'vitest/config';
 
 const testMigrations = await readD1Migrations('./migrations');
 
-export default defineWorkersConfig({
+export default defineConfig({
+	plugins: [
+		cloudflareTest({
+			wrangler: { configPath: './wrangler.jsonc' },
+			miniflare: {
+				bindings: {
+					TEST_MIGRATIONS: testMigrations,
+					GITHUB_REPO: 'rownative/courses',
+					INTERVALS_CLIENT_ID: 'test-client-id',
+					INTERVALS_CLIENT_SECRET: 'test-client-secret',
+					TOKEN_ENCRYPTION_KEY: 'test-encryption-key-32-chars!!xx',
+				},
+			},
+		}),
+	],
 	test: {
 		coverage: {
 			provider: 'istanbul',
@@ -15,20 +30,12 @@ export default defineWorkersConfig({
 				'src/course-time.ts': { lines: 75 },
 				'src/content-filter.ts': { lines: 75 },
 				'src/handicap.ts': { lines: 95 },
-			},
-		},
-		poolOptions: {
-			workers: {
-				wrangler: { configPath: './wrangler.jsonc' },
-				miniflare: {
-					bindings: {
-						TEST_MIGRATIONS: testMigrations,
-						GITHUB_REPO: 'rownative/courses',
-						INTERVALS_CLIENT_ID: 'test-client-id',
-						INTERVALS_CLIENT_SECRET: 'test-client-secret',
-						TOKEN_ENCRYPTION_KEY: 'test-encryption-key-32-chars!!xx',
-					},
-				},
+				// Route builder (rownative/courses#34)
+				'src/user-routes.ts': { lines: 85 },
+				'src/course-validate.ts': { lines: 85 },
+				'src/course-export.ts': { lines: 90 },
+				// Timing built courses (rownative/courses#35 review)
+				'src/course-timing.ts': { lines: 85 },
 			},
 		},
 	},
