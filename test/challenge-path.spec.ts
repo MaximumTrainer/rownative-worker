@@ -1,4 +1,4 @@
-import { env, applyD1Migrations, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
+import { env, applyD1Migrations, reset, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { storedCourseTrack, downsampleCourseSegment } from '../src/course-segment';
@@ -33,6 +33,7 @@ async function result(path: string | null = '[[1,2],[3,4]]') {
     .bind(path).run();
 }
 beforeEach(async () => {
+  await reset(); // tests share storage since vitest-pool-workers 0.13
   await applyD1Migrations(env.DB!, env.TEST_MIGRATIONS);
   await env.ROWING_COURSES!.put('removed-challenges:list', '[]');
 });
