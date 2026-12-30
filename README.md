@@ -53,7 +53,7 @@ The worker runs on Cloudflare and handles all `/api/*` and `/oauth/*` routes for
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
 | `/api/organiser/challenges` | GET | Cookie | My challenges. Returns `{ challenges }` |
-| `/api/organiser/challenges` | POST | Cookie | Create challenge. Body: `{ name, courseId, rowStart, rowEnd, submitEnd, collectionId?, notes?, isPublic? }` |
+| `/api/organiser/challenges` | POST | Cookie | Create challenge. Body: `{ name, courseId, rowStart, rowEnd, submitEnd, collectionId?, notes?, isPublic? }`. `courseId` must be a library course: a built course (`r-…`) is refused until it is submitted and merged |
 | `/api/organiser/standard-collections` | GET | Cookie | List standard collections (built-in + custom). Returns `{ collections }` |
 | `/api/organiser/standard-collections` | POST | Cookie | Create custom collection. Body: JSON `{ name }` or multipart `name` (+ optional `file`) |
 

@@ -160,6 +160,29 @@ describe('public courses go through the library PR, not a sharing setting', () =
 	});
 });
 
+describe('challenges run on library courses only (courses#36)', () => {
+	async function createChallenge(courseId: string) {
+		const ctx = createExecutionContext();
+		const init = await as('111', {
+			method: 'POST',
+			body: JSON.stringify({ name: 'Winter head', courseId, rowStart: '2027-01-02T08:00:00', rowEnd: '2027-01-03T08:00:00', submitEnd: '2027-01-04T08:00:00' }),
+		});
+		// A local request acts as an organiser (dev rule), so the course check is what decides.
+		const res = await worker.fetch(new Request('http://localhost:8787/api/organiser/challenges', init), env, ctx);
+		await waitOnExecutionContext(ctx);
+		return res;
+	}
+
+	it('refuses a built course, even one shared by link, and says to submit it first', async () => {
+		const id = await saveId('111', { course: course(), visibility: 'link' });
+		const res = await createChallenge(id);
+		expect(res.status).toBe(400);
+		expect(((await res.json()) as { error: string }).error).toMatch(/library/i);
+		const n = await env.DB!.prepare('SELECT COUNT(*) AS n FROM challenges WHERE course_id = ?').bind(id).first<{ n: number }>();
+		expect(n?.n).toBe(0);
+	});
+});
+
 describe('CrewNerd sync', () => {
 	it('adds the rower\'s built courses to the liked-courses KML', async () => {
 		await save('111', { course: course() });

@@ -2118,6 +2118,11 @@ async function handleCreateChallenge(request: Request, athleteId: string, env: E
     if (!name || !courseId || !rowStart || !rowEnd || !submitEnd) {
       return jsonResponse({ error: 'name, courseId, rowStart, rowEnd, submitEnd required' }, 400, true, request);
     }
+    // A built course can change or vanish at its owner's whim: challenges need a reviewed,
+    // stable library course (courses#36).
+    if (isBuiltCourseId(courseId)) {
+      return jsonResponse({ error: 'Challenges run on library courses. Submit this course to the library first, then set the challenge on it once its pull request is merged.' }, 400, true, request);
+    }
     const rs = new Date(rowStart);
     const re = new Date(rowEnd);
     const se = new Date(submitEnd);
