@@ -370,4 +370,17 @@ describe('timing built courses (review point 2)', () => {
 		times = (await (await call('/api/me/course-times', await as('111'))).json()) as Times;
 		expect(times.courseTimes[0]).toMatchObject({ course_id: id, courseDeleted: true });
 	});
+
+	it('keeps times readable under the built course after it is submitted and merged into the library', async () => {
+		const id = await saveId('111', { course: course(), visibility: 'link' });
+		const body = JSON.stringify({ activityId: 'i2', timeS: 210, distanceM: 817 });
+		expect((await call(`/api/courses/${id}/course-times`, await as('111', { method: 'POST', body }))).status).toBeLessThan(300);
+		mockGitHubPr('merged');
+		expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method: 'POST' }), withGitHub())).status).toBe(200);
+		// The times stay on the r- id (they are not moved to the library id), named and unchanged.
+		const times = (await (await call('/api/me/course-times', await as('111'))).json()) as { courseTimes: Array<Record<string, unknown>> };
+		expect(times.courseTimes).toHaveLength(1);
+		expect(times.courseTimes[0]).toMatchObject({ course_id: id, courseName: 'Charles - BU Bridge to Weeks', courseChanged: false });
+		expect(times.courseTimes[0]).not.toHaveProperty('courseDeleted');
+	});
 });
