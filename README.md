@@ -133,11 +133,10 @@ For local dev, run `npx wrangler d1 migrations apply rowing-courses-db --local` 
 
 ### 4. Secrets
 
-Set these via `wrangler secret put <NAME>`:
+The OAuth client ID is public and set in `wrangler.jsonc` `vars`. Set these secrets via `wrangler secret put <NAME>`, and never commit them:
 
 | Secret | Description |
 |--------|-------------|
-| `INTERVALS_CLIENT_ID` | OAuth client ID from intervals.icu |
 | `INTERVALS_CLIENT_SECRET` | OAuth client secret from intervals.icu |
 | `TOKEN_ENCRYPTION_KEY` | Secret used for AES-256-GCM session encryption (≥ 32 bytes) |
 | `GITHUB_TOKEN` | GitHub PAT or App token for course import (submit, update, import-zip) |
