@@ -21,8 +21,8 @@ export default defineWorkersConfig({
 			workers: {
 				wrangler: { configPath: './wrangler.jsonc' },
 				miniflare: {
-					bindings: { TEST_MIGRATIONS: testMigrations },
-					vars: {
+					bindings: {
+						TEST_MIGRATIONS: testMigrations,
 						GITHUB_REPO: 'rownative/courses',
 						INTERVALS_CLIENT_ID: 'test-client-id',
 						INTERVALS_CLIENT_SECRET: 'test-client-secret',

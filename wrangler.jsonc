@@ -38,14 +38,13 @@
 		}
 	],
 	/**
-	 * Default bindings so `env.INTERVALS_*` is never undefined (avoids client_id=undefined in OAuth URLs).
-	 * Production: override with `wrangler secret put` (secrets take precedence).
-	 * Local real OAuth: use `.dev.vars` with real intervals.icu credentials (overrides these defaults).
+	 * Public values only. This repo is public: never put a secret in this file.
+	 * INTERVALS_CLIENT_SECRET, TOKEN_ENCRYPTION_KEY and GITHUB_TOKEN are Cloudflare secrets
+	 * (`wrangler secret put`) in production and live in `.dev.vars` (gitignored) locally.
+	 * A var with the same name as a secret replaces and deletes the secret on deploy.
 	 */
 	"vars": {
-		"INTERVALS_CLIENT_ID": "262",
-		"INTERVALS_CLIENT_SECRET": "18b3505ea654470eb2bf5f19e189de8a",
-		"TOKEN_ENCRYPTION_KEY": "803747af0799439e82cb8e68a84716ade77f401522e692f0c1aa011e84579b17"
+		"INTERVALS_CLIENT_ID": "262"
 	}
 	/**
 	 * Smart Placement

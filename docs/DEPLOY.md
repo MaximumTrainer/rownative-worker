@@ -46,11 +46,10 @@ Migrations are in `migrations/` and create tables for `course_times`, `challenge
 
 ## 2. Secrets
 
-Set production secrets with `wrangler secret put`:
+The OAuth client ID is public and set in `wrangler.jsonc` `vars`. Set production secrets with `wrangler secret put`, and never commit them:
 
 | Secret | Description |
 |--------|-------------|
-| `INTERVALS_CLIENT_ID` | From intervals.icu Developer Settings |
 | `INTERVALS_CLIENT_SECRET` | From intervals.icu Developer Settings |
 | `TOKEN_ENCRYPTION_KEY` | Random 32+ byte key for session encryption (e.g. `openssl rand -base64 32`) |
 | `GITHUB_TOKEN` | GitHub PAT or App token (for course submit/update/import, organisers fetch, challenge-created notifications). Needs `repo` scope for issue creation. |
@@ -65,7 +64,7 @@ Optional: `GITHUB_REPO` env var (default: `rownative/courses`).
 2. Create OAuth application
 3. **Redirect URI**: `https://rownative.icu/oauth/callback` (production) or `http://localhost:8787/oauth/callback` (local)
 4. **Scopes**: `ACTIVITY:READ`
-5. Copy Client ID and Secret into Wrangler secrets
+5. Put the Client ID in `wrangler.jsonc` `vars` and the Secret into a Wrangler secret
 
 ---
 
