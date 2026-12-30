@@ -282,6 +282,14 @@ describe('a submitted course is not stuck (review point 1)', () => {
 		expect(del.status).toBe(200);
 		expect((await call(`/api/me/routes/${id}`, await as('111'))).status).toBe(404);
 	});
+
+	it('only POST submits: any other method on /submit is refused and changes nothing', async () => {
+		const id = await saveId('111', { course: course() });
+		for (const method of ['GET', 'PUT', 'DELETE']) {
+			expect((await call(`/api/me/routes/${id}/submit`, await as('111', { method }))).status).toBe(405);
+		}
+		expect((await call(`/api/me/routes/${id}`, await as('111'))).status).toBe(200);
+	});
 });
 
 describe('choosing which built courses go to CrewNerd (review point 7)', () => {
